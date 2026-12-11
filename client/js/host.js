@@ -5,20 +5,10 @@ let hostAudioContext = null;
 let hostGainNode = null;
 const peerConnections = new Map(); // Map of listenerId -> RTCPeerConnection
 
-// ICE servers configuration - fetched from server
-let iceServers = {
-  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-  iceCandidatePoolSize: 10
-};
-
-// Fetch ICE server configuration from server
-fetch('/api/ice-servers')
-  .then(res => res.json())
-  .then(config => {
-    iceServers = { ...config, iceCandidatePoolSize: 10 };
-    console.log('Loaded ICE server configuration:', iceServers);
-  })
-  .catch(err => console.error('Failed to load ICE servers:', err));
+// Per-listener connection recovery: a 'disconnected' peer connection often recovers by itself,
+// so wait this long before rebuilding it; 'failed' is rebuilt straight away.
+const PEER_DISCONNECT_GRACE_MS = 8000;
+const peerRecoveryTimers = new Map(); // listenerId -> timeout id
 
 // Initialize host controls when DOM is ready
 if (document.readyState === 'loading') {
@@ -48,7 +38,9 @@ function initHostControls() {
   }
   
   if (stopBtn) {
-    stopBtn.addEventListener('click', () => {
+    stopBtn.addEventListener('click', async () => {
+      stopBtn.disabled = true;
+      await endParty();
       stopStreaming();
       location.reload();
     });
@@ -139,6 +131,26 @@ function setHostBanner(text) {
   banner.textContent = text;
 }
 
+// Tells the server the party is over so listeners are told right away, instead of the
+// server holding the room open for the reconnect grace period. Resolves after the ack or 2s.
+function endParty() {
+  if (!currentRoomCode || !socket.connected) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2000);
+    socket.emit('end-room', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+// Closing or reloading the tab ends the party too (best effort: the page can't wait for the ack)
+window.addEventListener('pagehide', () => {
+  if (localStream && currentRoomCode && socket.connected) {
+    socket.emit('end-room');
+  }
+});
+
 function endHostSessionAfterFailedResume(message) {
   setHostBanner(null);
   stopStreaming();
@@ -173,15 +185,13 @@ socket.on('connect', () => {
     for (const listenerId of response.listeners) {
       const existing = peerConnections.get(listenerId);
       if (existing && existing.connectionState === 'connected') continue;
-      if (existing) existing.close();
       await createPeerConnection(listenerId);
     }
 
     // Drop connections for listeners that left during the outage
-    for (const [listenerId, pc] of peerConnections) {
+    for (const listenerId of [...peerConnections.keys()]) {
       if (!response.listeners.includes(listenerId)) {
-        pc.close();
-        peerConnections.delete(listenerId);
+        closePeerConnection(listenerId);
       }
     }
   });
@@ -226,8 +236,9 @@ async function startAudioCapture() {
     }
 
     // Handle stream end (user stops sharing)
-    localStream.getAudioTracks()[0].addEventListener('ended', () => {
+    localStream.getAudioTracks()[0].addEventListener('ended', async () => {
       console.log('Audio track ended');
+      await endParty();
       stopStreaming();
       alert('Screen sharing stopped. The party has ended.');
       location.reload();
@@ -264,6 +275,8 @@ function stopStreaming() {
   }
 
   // Close all peer connections
+  peerRecoveryTimers.forEach(timer => clearTimeout(timer));
+  peerRecoveryTimers.clear();
   peerConnections.forEach(pc => pc.close());
   peerConnections.clear();
 }
@@ -279,7 +292,7 @@ function applyGainControl(stream) {
   source.connect(hostGainNode);
   hostGainNode.connect(destination);
   
-  console.log('Applied gain control: 5.0x boost');
+  console.log('Applied gain control: 3.0x boost');
   return destination.stream;
 }
 
@@ -298,15 +311,43 @@ socket.on('listener-left', (data) => {
   console.log('Listener left:', data.listenerId);
   updateParticipantCount(data.participantCount);
   
-  const pc = peerConnections.get(data.listenerId);
-  if (pc) {
-    pc.close();
-    peerConnections.delete(data.listenerId);
-  }
+  closePeerConnection(data.listenerId);
 });
+
+// A listener's stream died or never arrived and it asked for a fresh offer
+socket.on('offer-requested', async (data) => {
+  if (!(processedStream || localStream) || !data || !data.listenerId) return;
+  console.log('Listener requested a new offer:', data.listenerId);
+  await createPeerConnection(data.listenerId);
+});
+
+function closePeerConnection(listenerId) {
+  const timer = peerRecoveryTimers.get(listenerId);
+  if (timer) {
+    clearTimeout(timer);
+    peerRecoveryTimers.delete(listenerId);
+  }
+  const pc = peerConnections.get(listenerId);
+  if (pc) {
+    pc.onconnectionstatechange = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onicecandidate = null;
+    pc.close();
+    peerConnections.delete(listenerId);
+  }
+}
+
+// Rebuilds a listener's peer connection with a fresh offer (the listener replaces its side when it sees it)
+function recoverPeerConnection(listenerId, pc) {
+  if (peerConnections.get(listenerId) !== pc) return; // already replaced
+  if (!socket.connected) return; // the resume-host flow rebuilds everything once we're back
+  console.log(`[${listenerId}] Rebuilding peer connection (state: ${pc.connectionState})`);
+  createPeerConnection(listenerId);
+}
 
 // Handle session ended by admin or automatic expiration
 socket.on('host-disconnected', (data) => {
+  if (currentMode !== 'host') return; // listeners handle this in app.js
   console.log('Session ended:', data);
   
   // Stop streaming
@@ -320,20 +361,50 @@ socket.on('host-disconnected', (data) => {
 });
 
 async function createPeerConnection(listenerId) {
-  const pc = new RTCPeerConnection(iceServers);
+  // Replace any previous connection to this listener
+  closePeerConnection(listenerId);
+
+  const config = await getIceConfig();
+  if (!(processedStream || localStream)) return; // streaming stopped while the config loaded
+  closePeerConnection(listenerId); // a second call may have raced past the await
+
+  const pc = new RTCPeerConnection(config);
+  pc.pendingCandidates = []; // listener candidates that arrive before its answer
   peerConnections.set(listenerId, pc);
-  
-  // Log ICE connection state changes
+
   pc.oniceconnectionstatechange = () => {
     console.log(`[${listenerId}] ICE connection state:`, pc.iceConnectionState);
-    if (pc.iceConnectionState === 'failed') {
-      console.error(`[${listenerId}] ICE connection failed!`);
-    }
   };
-  
-  // Log connection state changes
+
   pc.onconnectionstatechange = () => {
+    if (peerConnections.get(listenerId) !== pc) return;
     console.log(`[${listenerId}] Connection state:`, pc.connectionState);
+
+    const pending = peerRecoveryTimers.get(listenerId);
+    switch (pc.connectionState) {
+      case 'connected':
+        if (pending) {
+          clearTimeout(pending);
+          peerRecoveryTimers.delete(listenerId);
+        }
+        break;
+      case 'disconnected':
+        // Often a brief network blip that ICE recovers from: give it a moment first
+        if (!pending) {
+          peerRecoveryTimers.set(listenerId, setTimeout(() => {
+            peerRecoveryTimers.delete(listenerId);
+            if (pc.connectionState !== 'connected') recoverPeerConnection(listenerId, pc);
+          }, PEER_DISCONNECT_GRACE_MS));
+        }
+        break;
+      case 'failed':
+        if (pending) {
+          clearTimeout(pending);
+          peerRecoveryTimers.delete(listenerId);
+        }
+        recoverPeerConnection(listenerId, pc);
+        break;
+    }
   };
 
   // Add audio stream to peer connection (use processed stream if available)
@@ -372,15 +443,6 @@ async function createPeerConnection(listenerId) {
     } else {
       console.log('ICE gathering complete for:', listenerId);
     }
-  };
-
-  // Monitor connection state
-  pc.onconnectionstatechange = () => {
-    console.log(`[${listenerId}] Connection state:`, pc.connectionState);
-  };
-  
-  pc.oniceconnectionstatechange = () => {
-    console.log(`[${listenerId}] ICE connection state:`, pc.iceConnectionState);
   };
 
   // Prefer Opus codec with high quality settings
@@ -431,6 +493,13 @@ socket.on('answer', async (data) => {
       console.log('Setting remote description for:', data.sender);
       await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
       console.log('Answer accepted from:', data.sender);
+
+      const queued = pc.pendingCandidates || [];
+      pc.pendingCandidates = [];
+      for (const candidate of queued) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(err =>
+          console.error('Error adding queued ICE candidate:', err));
+      }
     } catch (error) {
       console.error('Error setting remote description:', error);
     }
@@ -442,6 +511,10 @@ socket.on('ice-candidate', async (data) => {
   console.log('Received ICE candidate from:', data.sender);
   const pc = peerConnections.get(data.sender);
   if (pc) {
+    if (!pc.remoteDescription) {
+      pc.pendingCandidates.push(data.candidate);
+      return;
+    }
     try {
       await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
     } catch (error) {

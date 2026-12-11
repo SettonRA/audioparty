@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Concentus;
 using NAudio.Wave;
@@ -11,7 +12,7 @@ using SIPSorceryMedia.Abstractions;
 
 namespace AudioPartyDesktop.Services;
 
-public enum ListenerConnectionState { Connecting, Connected, Lost }
+public enum ListenerConnectionState { Connecting, Connected, Reconnecting, Lost }
 
 /// <summary>
 /// Listener side of a party: answers the host's WebRTC offer, receives the Opus RTP stream,
@@ -44,6 +45,20 @@ public sealed class WebRtcListenerService : IDisposable
     private int _lastFrameSamples = 960;
     private long _packetsReceived;
 
+    // Stream recovery: if the stream drops (or never arrives), ask the host for a fresh offer
+    private static readonly TimeSpan InitialOfferWait = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DisconnectGrace = TimeSpan.FromSeconds(6); // 'disconnected' often recovers by itself
+    private static readonly TimeSpan OfferRetryInterval = TimeSpan.FromSeconds(10);
+    private const int MaxOfferRequests = 6;
+    private CancellationTokenSource? _recoveryCts;
+    private volatile bool _hostOffline;
+
+    // SIPSorcery doesn't run ICE consent checks, so a dead path can stay "connected" forever.
+    // Track media liveness instead: RTP, or RTCP reports (which keep flowing while the host is paused).
+    private static readonly TimeSpan MediaSilenceLimit = TimeSpan.FromSeconds(12);
+    private long _lastMediaTicks;
+    private Timer? _livenessTimer;
+
     public event Action<ListenerConnectionState>? ConnectionStateChanged;
 
     public WebRtcListenerService(SignalingClient signaling)
@@ -52,6 +67,7 @@ public sealed class WebRtcListenerService : IDisposable
         _signaling.OfferReceived += OnOfferReceived;
         _signaling.IceCandidateReceived += OnIceCandidateReceived;
         _signaling.HostResumed += OnHostResumed;
+        _signaling.HostReconnecting += OnHostReconnecting;
     }
 
     public async Task LoadIceServersAsync(string serverUrl) => _iceServers = await IceServerProvider.LoadAsync(serverUrl);
@@ -67,7 +83,116 @@ public sealed class WebRtcListenerService : IDisposable
         }
     }
 
-    private void OnHostResumed(string newHostId) => _hostId = newHostId;
+    private void OnHostResumed(string newHostId)
+    {
+        _hostId = newHostId;
+        _hostOffline = false;
+    }
+
+    private void OnHostReconnecting() => _hostOffline = true;
+
+    /// <summary>Call after joining (or rejoining) a party: requests a stream if none arrives in time.</summary>
+    public void BeginSession()
+    {
+        _hostOffline = false;
+        StartRecovery(InitialOfferWait, restart: true);
+    }
+
+    private void MarkMediaActivity() => Interlocked.Exchange(ref _lastMediaTicks, Environment.TickCount64);
+
+    private bool MediaIsStale => Environment.TickCount64 - Interlocked.Read(ref _lastMediaTicks) > MediaSilenceLimit.TotalMilliseconds;
+
+    /// <summary>Connected per ICE/DTLS and actually receiving media or RTCP.</summary>
+    private bool IsConnected
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_pc?.connectionState != RTCPeerConnectionState.connected) return false;
+            }
+            return !MediaIsStale;
+        }
+    }
+
+    private void CheckLiveness(object? _)
+    {
+        bool connectedPc;
+        lock (_lock) connectedPc = _pc?.connectionState == RTCPeerConnectionState.connected;
+        if (!connectedPc || !MediaIsStale) return;
+
+        lock (_lock)
+        {
+            if (_recoveryCts is not null) return; // already recovering
+        }
+        DebugLog.Write("[listener] no media or RTCP from the host for a while; treating the stream as dropped");
+        ConnectionStateChanged?.Invoke(ListenerConnectionState.Reconnecting);
+        StartRecovery(TimeSpan.Zero, restart: true);
+    }
+
+    /// <summary>
+    /// Starts the recovery loop: after <paramref name="firstDelay"/>, and then every
+    /// <see cref="OfferRetryInterval"/>, ask the host for a fresh offer until the stream connects.
+    /// </summary>
+    private void StartRecovery(TimeSpan firstDelay, bool restart)
+    {
+        CancellationToken token;
+        lock (_lock)
+        {
+            if (_recoveryCts is not null && !restart) return; // already running
+            _recoveryCts?.Cancel();
+            _recoveryCts = new CancellationTokenSource();
+            token = _recoveryCts.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var delay = firstDelay;
+                int requests = 0;
+                while (true)
+                {
+                    await Task.Delay(delay, token);
+                    delay = OfferRetryInterval;
+                    if (IsConnected) break;
+
+                    // While our socket or the host's is down, the reconnect flows handle it: keep checking
+                    if (!_signaling.IsConnected || _hostOffline) continue;
+
+                    if (requests >= MaxOfferRequests)
+                    {
+                        DebugLog.Write("[listener] no stream after repeated offer requests; giving up");
+                        ConnectionStateChanged?.Invoke(ListenerConnectionState.Lost);
+                        break;
+                    }
+
+                    requests++;
+                    DebugLog.Write($"[listener] stream not connected - requesting a new offer ({requests}/{MaxOfferRequests})");
+                    ConnectionStateChanged?.Invoke(ListenerConnectionState.Reconnecting);
+                    await _signaling.RequestOfferAsync();
+                }
+            }
+            catch (OperationCanceledException) { /* recovery cancelled */ }
+            catch (Exception ex) { DebugLog.Write($"[listener] recovery loop failed: {ex.Message}"); }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (_recoveryCts?.Token == token) _recoveryCts = null;
+                }
+            }
+        });
+    }
+
+    private void CancelRecovery()
+    {
+        lock (_lock)
+        {
+            _recoveryCts?.Cancel();
+            _recoveryCts = null;
+        }
+    }
 
     private async void OnOfferReceived(string senderId, string offerJson)
     {
@@ -85,6 +210,9 @@ public sealed class WebRtcListenerService : IDisposable
             pc.addTrack(new MediaStreamTrack(format, MediaStreamStatusEnum.RecvOnly));
 
             pc.OnRtpPacketReceived += OnRtpPacketReceived;
+            pc.OnReceiveReport += (_, _, _) => MarkMediaActivity();
+            MarkMediaActivity(); // give the new connection a full silence window
+            _livenessTimer ??= new Timer(CheckLiveness, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
             pc.onicecandidate += candidate =>
             {
                 if (candidate is not null && _hostId is not null)
@@ -96,14 +224,27 @@ public sealed class WebRtcListenerService : IDisposable
             pc.onconnectionstatechange += state =>
             {
                 DebugLog.Write($"[listener] connection state: {state}");
+                lock (_lock)
+                {
+                    if (!ReferenceEquals(_pc, pc)) return; // an old connection being torn down
+                }
+
                 switch (state)
                 {
                     case RTCPeerConnectionState.connected:
+                        CancelRecovery();
                         ConnectionStateChanged?.Invoke(ListenerConnectionState.Connected);
                         break;
-                    case RTCPeerConnectionState.failed:
                     case RTCPeerConnectionState.disconnected:
-                        ConnectionStateChanged?.Invoke(ListenerConnectionState.Lost);
+                        ConnectionStateChanged?.Invoke(ListenerConnectionState.Reconnecting);
+                        StartRecovery(DisconnectGrace, restart: false);
+                        break;
+                    case RTCPeerConnectionState.failed:
+                    case RTCPeerConnectionState.closed:
+                        // "closed" here means the host closed its side (DTLS close): we clear _pc
+                        // before closing a connection ourselves, so our own closes never get this far.
+                        ConnectionStateChanged?.Invoke(ListenerConnectionState.Reconnecting);
+                        StartRecovery(TimeSpan.Zero, restart: true);
                         break;
                 }
             };
@@ -136,7 +277,8 @@ public sealed class WebRtcListenerService : IDisposable
         catch (Exception ex)
         {
             DebugLog.Write($"[listener] failed to handle offer: {ex}");
-            ConnectionStateChanged?.Invoke(ListenerConnectionState.Lost);
+            ConnectionStateChanged?.Invoke(ListenerConnectionState.Reconnecting);
+            StartRecovery(OfferRetryInterval, restart: true); // ask for another offer rather than giving up
         }
     }
 
@@ -168,6 +310,7 @@ public sealed class WebRtcListenerService : IDisposable
     {
         if (media != SDPMediaTypesEnum.audio || _decoder is null || _buffer is null) return;
 
+        MarkMediaActivity();
         try
         {
             ushort sequence = packet.Header.SequenceNumber;
@@ -259,6 +402,9 @@ public sealed class WebRtcListenerService : IDisposable
     /// <summary>Tears down the connection and stops playback (leaving the party).</summary>
     public void Stop()
     {
+        _livenessTimer?.Dispose();
+        _livenessTimer = null;
+        CancelRecovery();
         CloseConnection();
         StopPlayback();
         _hostId = null;
@@ -269,6 +415,7 @@ public sealed class WebRtcListenerService : IDisposable
         _signaling.OfferReceived -= OnOfferReceived;
         _signaling.IceCandidateReceived -= OnIceCandidateReceived;
         _signaling.HostResumed -= OnHostResumed;
+        _signaling.HostReconnecting -= OnHostReconnecting;
         Stop();
     }
 }

@@ -25,9 +25,10 @@ public partial class MainWindow : Window
     private readonly WebRtcListenerService _webRtcListener;
 
     private string? _currentRoomCode;
+    private string? _hostToken;       // lets us reclaim the room after a socket drop
+    private bool _hostSocketDropped;  // socket dropped while hosting; resume on reconnect
     private bool _isHosting;
     private bool _discordSharingEnabled;
-    private bool _isIntentionalDisconnect;
 
     // Listener (join a party) state
     private bool _isListening;
@@ -64,6 +65,11 @@ public partial class MainWindow : Window
             if (_isListening && _listenerConnected) SetListenerStatus("🟢 Connected", "#4ADE80");
         });
         _webRtcListener.ConnectionStateChanged += state => Dispatcher.Invoke(() => OnListenerConnectionStateChanged(state));
+        _signaling.OfferRequested += listenerId =>
+        {
+            if (_isHosting) _ = _webRtcHost.RebuildPeerConnectionAsync(listenerId);
+        };
+        Closing += OnWindowClosing;
 
         _audioCapture.FrameCaptured += _webRtcHost.SendAudioFrame;
         _audioCapture.FrameCaptured += _songDetection.OnFrame;
@@ -144,7 +150,50 @@ public partial class MainWindow : Window
 
             // Socket dropped mid-party and came back: rejoin the same room under the new socket id.
             if (_isListening && _listenerRejoining) _ = RejoinAsync();
+
+            // Same for the host: reclaim the room the server has been holding open.
+            if (_isHosting && _hostSocketDropped) _ = ResumeHostingAsync();
         });
+    }
+
+    /// <summary>
+    /// Host's socket reconnected: reclaim the room with the host token. Listener streams are
+    /// peer-to-peer, so most keep playing through the outage; any that died get rebuilt.
+    /// </summary>
+    private async Task ResumeHostingAsync()
+    {
+        var roomCode = _currentRoomCode;
+        var token = _hostToken;
+        if (roomCode is null || token is null) return;
+
+        try
+        {
+            var result = await _signaling.ResumeHostAsync(roomCode, token);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!_isHosting) return;
+
+                if (!result.Success)
+                {
+                    DebugLog.Write($"Resume host failed: {result.Error}");
+                    StopHosting();
+                    MessageBox.Show("Lost connection to the server for too long. The party has ended.", "AudioParty",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    ShowHomePanel();
+                    return;
+                }
+
+                _hostSocketDropped = false;
+                ParticipantText.Text = $"👥 {result.ParticipantCount}/10";
+                DebugLog.Write($"Resumed hosting room {roomCode} with {result.Listeners.Length} listener(s)");
+            });
+
+            if (result.Success) _webRtcHost.ReconcileListeners(result.Listeners);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"Resume host failed: {ex.Message}");
+        }
     }
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -199,22 +248,22 @@ public partial class MainWindow : Window
             HostButton.IsEnabled = false;
             JoinButton.IsEnabled = false;
 
-            if (_isListening && !_isIntentionalDisconnect)
+            if (_isListening)
             {
                 // Socket.IO reconnects by itself; OnSignalingConnected rejoins the room.
                 _listenerRejoining = true;
                 SetListenerStatus("🟡 Reconnecting...", "#FB923C");
             }
 
-            if (_isHosting && !_isIntentionalDisconnect)
+            if (_isHosting)
             {
-                StopHosting();
-                MessageBox.Show("Lost connection to the server. The party has ended.", "AudioParty",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                ShowHomePanel();
+                // Keep capturing and streaming: the server holds the room open for a grace period
+                // and OnSignalingConnected reclaims it. Listeners already connected keep playing.
+                _hostSocketDropped = true;
+                SetStatus("🟡 Reconnecting... (party held open)", "#FB923C",
+                    "Lost connection to the AudioParty server. Your party is being held open while we reconnect.");
             }
 
-            _isIntentionalDisconnect = false;
         });
     }
 
@@ -236,9 +285,12 @@ public partial class MainWindow : Window
             await _webRtcHost.LoadIceServersAsync(ServerUrl);
             _audioCapture.Start(source);
             SourceText.Text = source.DisplayName;
-            var roomCode = await _signaling.CreateRoomAsync();
+            var room = await _signaling.CreateRoomAsync();
+            var roomCode = room.RoomId;
 
             _currentRoomCode = roomCode;
+            _hostToken = room.HostToken;
+            _hostSocketDropped = false;
             _isHosting = true;
 
             RoomCodeText.Text = roomCode;
@@ -258,8 +310,17 @@ public partial class MainWindow : Window
 
     private async void OnListenerJoined(string listenerId, int participantCount)
     {
-        await Dispatcher.InvokeAsync(() => ParticipantText.Text = $"👥 {participantCount}/10");
-        await _webRtcHost.CreatePeerConnectionForListenerAsync(listenerId);
+        // async void: an exception escaping here would crash the app, so contain everything
+        try
+        {
+            await Dispatcher.InvokeAsync(() => ParticipantText.Text = $"👥 {participantCount}/10");
+            if (!_isHosting) return;
+            await _webRtcHost.CreatePeerConnectionForListenerAsync(listenerId);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"[{listenerId}] could not start the stream: {ex.Message}");
+        }
     }
 
     private void OnListenerLeft(string listenerId, int participantCount)
@@ -317,23 +378,46 @@ public partial class MainWindow : Window
         DiscordButton.Content = "✅ Sharing on Discord";
         DiscordButton.IsEnabled = false;
 
-        await _signaling.EnableDiscordSharingAsync(_currentRoomCode);
+        try
+        {
+            await _signaling.EnableDiscordSharingAsync(_currentRoomCode);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"Enabling Discord sharing failed: {ex.Message}");
+        }
     }
 
     private async void EndPartyButton_Click(object sender, RoutedEventArgs e)
     {
-        _isIntentionalDisconnect = true;
         StopHosting();
         ShowHomePanel();
 
-        // Disconnecting tells the server (server/index.js 'disconnect' handler) that
-        // the host left, so it deletes the room immediately instead of leaving it
-        // to linger until the session timeout. Reconnect right after so the app is
-        // ready to host another party without a restart.
-        SetStatus("⏳ Reconnecting...");
-        HostButton.IsEnabled = false;
-        await _signaling.DisconnectAsync();
-        await _signaling.ConnectAsync();
+        // Tell the server explicitly so listeners hear right away; a plain disconnect would make
+        // the server hold the room open for the host-reconnect grace period instead.
+        try
+        {
+            await _signaling.EndRoomAsync();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"End room failed: {ex.Message}");
+        }
+    }
+
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        // End the party (or leave it) on the way out so nobody waits out a grace period.
+        // Run off the UI thread and cap the wait so closing never hangs.
+        try
+        {
+            if (_isHosting) Task.Run(() => _signaling.EndRoomAsync()).Wait(TimeSpan.FromSeconds(2));
+            else if (_isListening) Task.Run(() => _signaling.LeaveRoomAsync()).Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"Leaving on close failed: {ex.Message}");
+        }
     }
 
     private void StopHosting()
@@ -343,6 +427,8 @@ public partial class MainWindow : Window
         _audioCapture.Stop();
         _webRtcHost.CloseAll();
         _currentRoomCode = null;
+        _hostToken = null;
+        _hostSocketDropped = false;
         _discordSharingEnabled = false;
         DiscordButton.Content = "📢 Share on Discord";
         DiscordButton.IsEnabled = true;
@@ -403,6 +489,7 @@ public partial class MainWindow : Window
             _webRtcListener.Volume = (float)(VolumeSlider.Value / 100.0);
             SetListenerStatus("🟡 Connecting...", "#FB923C");
             ShowListeningPanel();
+            _webRtcListener.BeginSession();
         }
         catch (Exception ex)
         {
@@ -431,6 +518,7 @@ public partial class MainWindow : Window
                     _listenerConnected = false;
                     SetListenerStatus("🟡 Connecting...", "#FB923C");
                     ListenerParticipantText.Text = $"👥 {result.ParticipantCount}/10";
+                    _webRtcListener.BeginSession();
                 }
                 else
                 {
@@ -457,9 +545,13 @@ public partial class MainWindow : Window
                 _listenerConnected = true;
                 SetListenerStatus("🟢 Connected", "#4ADE80");
                 break;
+            case ListenerConnectionState.Reconnecting:
+                _listenerConnected = false;
+                SetListenerStatus("🟡 Reconnecting...", "#FB923C");
+                break;
             case ListenerConnectionState.Lost:
                 _listenerConnected = false;
-                SetListenerStatus("🔴 Connection lost", "#F87171");
+                SetListenerStatus("🔴 Connection lost - try rejoining", "#F87171");
                 break;
             default:
                 _listenerConnected = false;
@@ -496,17 +588,17 @@ public partial class MainWindow : Window
 
     private async void LeaveButton_Click(object sender, RoutedEventArgs e)
     {
-        _isIntentionalDisconnect = true;
         StopListening();
         ShowHomePanel();
 
-        // The server removes a listener when its socket closes (there is no explicit leave event),
-        // so reconnect afterwards to be ready to host or join another party.
-        SetStatus("⏳ Reconnecting...");
-        HostButton.IsEnabled = false;
-        JoinButton.IsEnabled = false;
-        await _signaling.DisconnectAsync();
-        await _signaling.ConnectAsync();
+        try
+        {
+            await _signaling.LeaveRoomAsync();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"Leave room failed: {ex.Message}");
+        }
     }
 
     private void StopListening()

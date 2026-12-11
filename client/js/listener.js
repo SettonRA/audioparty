@@ -3,8 +3,17 @@ let peerConnection = null;
 let hostId = null;
 const remoteAudio = document.getElementById('remote-audio');
 let iceCandidateQueue = [];
-let listenerAudioContext = null;
-let listenerGainNode = null;
+let negotiating = false;     // true while an offer is being applied; candidates are queued meanwhile
+let offerGeneration = 0;     // guards against a newer offer arriving mid-negotiation
+
+// Stream recovery: if the stream drops (or never arrives), ask the host for a fresh offer
+const INITIAL_OFFER_WAIT_MS = 15000;      // no stream this long after joining -> ask for one
+const LISTENER_DISCONNECT_GRACE_MS = 6000; // 'disconnected' often recovers by itself
+const OFFER_RETRY_MS = 10000;
+const MAX_OFFER_REQUESTS = 6;
+let recoveryTimer = null;
+let offerRequests = 0;
+let listenerHostOffline = false; // host's socket is down; it rebuilds every stream when it returns
 
 // Volume control
 const volumeSlider = document.getElementById('volume-slider');
@@ -23,128 +32,140 @@ document.getElementById('leave-party-btn').addEventListener('click', () => {
   window.location.href = '/';
 });
 
+function setListenerStatus(text, connected) {
+  const status = document.getElementById('connection-status');
+  status.textContent = text;
+  status.classList.toggle('connected', !!connected);
+  status.style.color = '';
+}
+
+function showListenerPlaying() {
+  document.getElementById('listener-connecting').classList.add('hidden');
+  document.getElementById('listener-error').classList.add('hidden');
+  document.getElementById('listener-playing').classList.remove('hidden');
+}
+
+function scheduleRecovery(delayMs) {
+  if (recoveryTimer) clearTimeout(recoveryTimer);
+  recoveryTimer = setTimeout(recoveryTick, delayMs);
+}
+
+function cancelRecovery() {
+  if (recoveryTimer) clearTimeout(recoveryTimer);
+  recoveryTimer = null;
+  offerRequests = 0;
+}
+
+function recoveryTick() {
+  recoveryTimer = null;
+  if (currentMode !== 'listener' || !hostId) return;
+  if (peerConnection && peerConnection.connectionState === 'connected') {
+    offerRequests = 0;
+    return;
+  }
+
+  // While our socket or the host's is down, the reconnect flows handle it: just keep checking
+  if (!socket.connected || listenerHostOffline) {
+    scheduleRecovery(OFFER_RETRY_MS);
+    return;
+  }
+
+  if (offerRequests >= MAX_OFFER_REQUESTS) {
+    showError('Lost connection to the host. Try rejoining the party.');
+    return;
+  }
+
+  offerRequests++;
+  console.log(`Stream not connected - requesting a new offer (attempt ${offerRequests}/${MAX_OFFER_REQUESTS})`);
+  setListenerStatus('🟡 Reconnecting...', false);
+  socket.emit('request-offer');
+  scheduleRecovery(OFFER_RETRY_MS);
+}
+
+socket.on('host-reconnecting', () => { listenerHostOffline = true; });
+socket.on('host-resumed', () => { listenerHostOffline = false; });
+
+function closeListenerPeerConnection() {
+  if (!peerConnection) return;
+  peerConnection.onconnectionstatechange = null;
+  peerConnection.oniceconnectionstatechange = null;
+  peerConnection.onicecandidate = null;
+  peerConnection.ontrack = null;
+  peerConnection.close();
+  peerConnection = null;
+}
+
 function initListener(receivedHostId) {
   console.log('initListener called with hostId:', receivedHostId);
   hostId = receivedHostId;
-  console.log('hostId set to:', hostId);
+  listenerHostOffline = false;
 
-  // Rejoining after a socket drop: discard the old connection and start clean
-  if (peerConnection) {
-    peerConnection.onconnectionstatechange = null;
-    peerConnection.oniceconnectionstatechange = null;
-    peerConnection.close();
-    peerConnection = null;
-  }
+  // Joining (or rejoining after a socket drop): discard any old connection; the host
+  // sends a fresh offer, and the peer connection is built when it arrives.
+  closeListenerPeerConnection();
   iceCandidateQueue = [];
-  setupPeerConnection();
+  cancelRecovery();
+  scheduleRecovery(INITIAL_OFFER_WAIT_MS);
 }
 
-function setupPeerConnection() {
-  peerConnection = new RTCPeerConnection(iceServers);
+function setupPeerConnection(config) {
+  const pc = new RTCPeerConnection(config);
+  peerConnection = pc;
 
-  // Monitor ICE gathering state
-  peerConnection.onicegatheringstatechange = () => {
-    console.log('ICE gathering state:', peerConnection.iceGatheringState);
-  };
-  
-  // Monitor ICE connection state
-  peerConnection.oniceconnectionstatechange = () => {
-    console.log('ICE connection state:', peerConnection.iceConnectionState);
-    if (peerConnection.iceConnectionState === 'failed') {
-      console.error('ICE connection failed!');
-      // Log the local and remote descriptions for debugging
-      console.log('Local description:', peerConnection.localDescription);
-      console.log('Remote description:', peerConnection.remoteDescription);
-    }
-  };
-  
-  // Monitor overall connection state
-  peerConnection.onconnectionstatechange = () => {
-    console.log('Connection state:', peerConnection.connectionState);
+  pc.onicegatheringstatechange = () => {
+    console.log('ICE gathering state:', pc.iceGatheringState);
   };
 
-  // Handle incoming tracks (audio and video)
-  peerConnection.ontrack = (event) => {
+  pc.oniceconnectionstatechange = () => {
+    console.log('ICE connection state:', pc.iceConnectionState);
+  };
+
+  // Handle incoming audio track
+  pc.ontrack = (event) => {
     console.log('Received remote track:', event.track.kind, 'readyState:', event.track.readyState);
-    
-    if (event.track.kind === 'audio') {
-      console.log('Setting audio srcObject, stream:', event.streams[0].id);
-      
-      // Use direct audio stream without gain processing for Chrome compatibility
-      remoteAudio.srcObject = event.streams[0];
-      console.log('Using direct audio stream (no gain boost)');
-      
-      // Function to start audio playback
-      const startPlayback = async () => {
-        try {
-          // Attempt to play
-          await remoteAudio.play();
-          console.log('Audio playing successfully');
-          
-          // Update UI to show playing state
-          document.getElementById('listener-connecting').classList.add('hidden');
-          document.getElementById('listener-playing').classList.remove('hidden');
-          document.getElementById('connection-status').textContent = '🟢 Connected';
-          document.getElementById('connection-status').classList.add('connected');
-          
-          // Set initial volume
-          remoteAudio.volume = volumeSlider.value / 100;
-          
-        } catch (err) {
-          console.error('Error playing audio:', err);
-          
-          if (err.name === 'NotAllowedError') {
-            console.log('Autoplay blocked by browser, waiting for user interaction...');
-            
-            // Update UI to indicate click needed
-            document.getElementById('listener-connecting').classList.add('hidden');
-            document.getElementById('listener-playing').classList.remove('hidden');
-            document.getElementById('connection-status').textContent = '🟡 Click to unmute';
-            document.getElementById('connection-status').style.color = '#fb923c';
-            
-            // Add click handler to entire document for easier activation
-            const activateAudio = async () => {
-              try {
-                await remoteAudio.play();
-                console.log('Audio started after user interaction');
-                
-                document.getElementById('connection-status').textContent = '🟢 Connected';
-                document.getElementById('connection-status').classList.add('connected');
-                document.getElementById('connection-status').style.color = '';
-                
-                remoteAudio.volume = volumeSlider.value / 100;
-                
-                document.removeEventListener('click', activateAudio);
-              } catch (retryErr) {
-                console.error('Failed to start audio after user interaction:', retryErr);
-              }
-            };
-            
-            document.addEventListener('click', activateAudio, { once: true });
-          } else {
-            // For other errors, still show the UI
-            document.getElementById('listener-connecting').classList.add('hidden');
-            document.getElementById('listener-playing').classList.remove('hidden');
-          }
+    if (event.track.kind !== 'audio') return;
+
+    remoteAudio.srcObject = event.streams[0];
+
+    const startPlayback = async () => {
+      try {
+        await remoteAudio.play();
+        console.log('Audio playing successfully');
+        showListenerPlaying();
+        // The connection-state handler owns the status; only claim "Connected" if it really is
+        if (pc.connectionState === 'connected') setListenerStatus('🟢 Connected', true);
+        else setListenerStatus('🟡 Connecting...', false);
+        remoteAudio.volume = volumeSlider.value / 100;
+      } catch (err) {
+        console.error('Error playing audio:', err);
+        showListenerPlaying();
+
+        if (err.name === 'NotAllowedError') {
+          console.log('Autoplay blocked by browser, waiting for user interaction...');
+          const status = document.getElementById('connection-status');
+          status.textContent = '🟡 Click to unmute';
+          status.style.color = '#fb923c';
+
+          const activateAudio = async () => {
+            try {
+              await remoteAudio.play();
+              console.log('Audio started after user interaction');
+              if (pc.connectionState === 'connected') setListenerStatus('🟢 Connected', true);
+              remoteAudio.volume = volumeSlider.value / 100;
+            } catch (retryErr) {
+              console.error('Failed to start audio after user interaction:', retryErr);
+            }
+          };
+          document.addEventListener('click', activateAudio, { once: true });
         }
-      };
-      
-      // Start playback
-      startPlayback();
-    }
+      }
+    };
+
+    startPlayback();
   };
 
-  // Handle ICE candidates
-  peerConnection.onicecandidate = (event) => {
+  pc.onicecandidate = (event) => {
     if (event.candidate) {
-      console.log('Sending ICE candidate to host:', {
-        type: event.candidate.type,
-        protocol: event.candidate.protocol,
-        address: event.candidate.address,
-        port: event.candidate.port,
-        priority: event.candidate.priority,
-        candidate: event.candidate.candidate
-      });
       socket.emit('ice-candidate', {
         target: hostId,
         candidate: event.candidate
@@ -154,18 +175,24 @@ function setupPeerConnection() {
     }
   };
 
-  // Handle connection state changes
-  peerConnection.onconnectionstatechange = () => {
-    console.log('Connection state:', peerConnection.connectionState);
-    
-    switch (peerConnection.connectionState) {
+  pc.onconnectionstatechange = () => {
+    if (peerConnection !== pc) return; // an old connection being torn down
+    console.log('Connection state:', pc.connectionState);
+
+    switch (pc.connectionState) {
       case 'connected':
-        document.getElementById('connection-status').textContent = '🟢 Connected';
-        document.getElementById('connection-status').classList.add('connected');
+        cancelRecovery();
+        showListenerPlaying();
+        setListenerStatus('🟢 Connected', true);
         break;
       case 'disconnected':
+        // Usually a short network blip: give ICE a moment, then ask for a fresh offer
+        setListenerStatus('🟡 Reconnecting...', false);
+        if (!recoveryTimer) scheduleRecovery(LISTENER_DISCONNECT_GRACE_MS);
+        break;
       case 'failed':
-        showError('Connection lost');
+        setListenerStatus('🟡 Reconnecting...', false);
+        scheduleRecovery(0);
         break;
       case 'closed':
         console.log('Connection closed');
@@ -173,99 +200,77 @@ function setupPeerConnection() {
     }
   };
 
-  // Handle ICE connection state
-  peerConnection.oniceconnectionstatechange = () => {
-    console.log('ICE connection state:', peerConnection.iceConnectionState);
-    
-    if (peerConnection.iceConnectionState === 'failed') {
-      showError('Failed to establish connection');
-    }
-  };
+  return pc;
 }
 
-// Handle offer from host
+// Handle offer from host: every offer starts a fresh peer connection
+// (first join, or the host rebuilt its side after a drop or a stream request)
 socket.on('offer', async (data) => {
+  if (currentMode !== 'listener') return;
   console.log('Received offer from host');
-  
-  if (!peerConnection) {
-    console.error('Peer connection not initialized');
-    showError('Connection not ready');
-    return;
-  }
-  
-  // A new offer on a peer connection that already negotiated means the host rebuilt
-  // its side after reconnecting: start over with a fresh peer connection.
-  if (peerConnection.remoteDescription) {
-    console.log('Fresh offer on an established connection - rebuilding peer connection');
-    peerConnection.close();
-    iceCandidateQueue = [];
-    setupPeerConnection();
-  }
+
+  const generation = ++offerGeneration;
+  negotiating = true;
+  iceCandidateQueue = [];
+  hostId = data.sender || hostId;
 
   try {
-    console.log('Setting remote description...');
-    await peerConnection.setRemoteDescription(new RTCSessionDescription(data.offer));
-    console.log('Remote description set successfully');
-    
-    // Process any queued ICE candidates
-    if (iceCandidateQueue.length > 0) {
-      console.log(`Processing ${iceCandidateQueue.length} queued ICE candidates`);
-      for (const candidate of iceCandidateQueue) {
-        try {
-          await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
-        } catch (err) {
-          console.error('Error adding queued ICE candidate:', err);
-        }
-      }
-      iceCandidateQueue = [];
+    const config = await getIceConfig();
+    if (generation !== offerGeneration) return; // a newer offer took over
+
+    closeListenerPeerConnection();
+    const pc = setupPeerConnection(config);
+
+    await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+    if (generation !== offerGeneration) return;
+
+    // Apply candidates that arrived while the offer was being processed
+    const queued = iceCandidateQueue;
+    iceCandidateQueue = [];
+    negotiating = false;
+    for (const candidate of queued) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(err =>
+        console.error('Error adding queued ICE candidate:', err));
     }
-    
-    console.log('Creating answer...');
-    const answer = await peerConnection.createAnswer();
-    console.log('Setting local description...');
-    await peerConnection.setLocalDescription(answer);
-    console.log('Local description set successfully');
-    
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    if (generation !== offerGeneration) return;
+
     socket.emit('answer', {
       target: hostId,
       answer: answer
     });
-    
     console.log('Answer sent to host:', hostId);
   } catch (error) {
     console.error('Error handling offer:', error);
-    showError('Failed to establish connection: ' + error.message);
+    if (generation === offerGeneration) {
+      negotiating = false;
+      scheduleRecovery(OFFER_RETRY_MS); // ask again rather than giving up
+    }
   }
 });
 
 // Handle ICE candidates from host
 socket.on('ice-candidate', async (data) => {
-  console.log('Received ICE candidate, sender:', data.sender);
-  
-  if (peerConnection) {
-    // If remote description not set yet, queue the candidate
-    if (!peerConnection.remoteDescription) {
-      console.log('Queueing ICE candidate - remote description not set yet');
-      iceCandidateQueue.push(data.candidate);
-      return;
-    }
-    
-    try {
-      await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
-      console.log('ICE candidate added successfully');
-    } catch (error) {
-      console.error('Error adding ICE candidate:', error);
-    }
-  } else {
-    console.log('Ignoring ICE candidate - no peer connection');
+  if (currentMode !== 'listener') return;
+
+  if (negotiating || !peerConnection || !peerConnection.remoteDescription) {
+    iceCandidateQueue.push(data.candidate);
+    return;
+  }
+
+  try {
+    await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
+  } catch (error) {
+    console.error('Error adding ICE candidate:', error);
   }
 });
 
 function disconnectFromParty() {
-  if (peerConnection) {
-    peerConnection.close();
-    peerConnection = null;
-  }
+  cancelRecovery();
+  hostId = null;
+  closeListenerPeerConnection();
   
   if (remoteAudio.srcObject) {
     remoteAudio.srcObject.getTracks().forEach(track => track.stop());

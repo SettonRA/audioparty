@@ -103,7 +103,7 @@ Optional `.env` settings:
    
    **Optional for TURN server (VPN/external connections):**
    - Set up a TURN server for WebRTC relay when direct connections fail
-   - Add `TURN_SERVER_URL`, `TURN_USERNAME`, and `TURN_CREDENTIAL` to `.env`
+   - Add `TURN_SERVER_URL` and `TURN_SECRET` to `.env`
    - See [TURN Server Setup](#turn-server-setup) section below
 
 4. **Start the server**:
@@ -267,10 +267,6 @@ heroku open
 
 For connections across different networks, VPNs, or restrictive firewalls, you'll need a TURN server to relay WebRTC traffic.
 
-### Quick Setup with Public TURN Servers
-
-AudioParty includes fallback public TURN servers by default. However, these may be unreliable. For production use, set up your own TURN server.
-
 ### Self-Hosted TURN Server (Recommended)
 
 **Requirements:**
@@ -279,13 +275,14 @@ AudioParty includes fallback public TURN servers by default. However, these may 
 
 **Using Coturn (Docker):**
 
-1. **Set up coturn** (see separate coturn project):
+1. **Set up coturn** with time-limited credentials (`use-auth-secret`) and a shared secret:
    ```bash
-   # Deploy coturn container with your configuration
    docker run -d --network=host \
      -v ./turnserver.conf:/etc/coturn/turnserver.conf \
-     coturn/coturn
+     coturn/coturn -c /etc/coturn/turnserver.conf --static-auth-secret="$TURN_SECRET"
    ```
+   Add `denied-peer-ip` lines for private ranges so the relay can't be used to reach your LAN:
+   anyone can fetch credentials from the public `/api/ice-servers` endpoint.
 
 2. **Configure DNS**:
    - Create an A record: `turn.yourdomain.com` → Your public IP
@@ -293,9 +290,11 @@ AudioParty includes fallback public TURN servers by default. However, these may 
 3. **Add to AudioParty `.env`**:
    ```env
    TURN_SERVER_URL=turn:turn.yourdomain.com:3478
-   TURN_USERNAME=your_username
-   TURN_CREDENTIAL=your_password
+   TURN_SECRET=same_value_as_coturn_static_auth_secret
    ```
+   The server signs short-lived credentials (`TURN_CREDENTIAL_TTL_HOURS`, default 24) and offers
+   the relay over both UDP and TCP. `TURNS_SERVER_URL` (e.g. `turns:turn.yourdomain.com:443`) adds
+   a TLS relay. Static `TURN_USERNAME`/`TURN_CREDENTIAL` still work when `TURN_SECRET` isn't set.
 
 4. **Restart AudioParty**:
    ```bash

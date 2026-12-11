@@ -259,9 +259,11 @@ socket.on('connect', () => {
   }
 });
 
-socket.on('host-disconnected', () => {
+socket.on('host-disconnected', (data) => {
   if (currentMode === 'listener') {
-    showError('Host ended the party');
+    listenerRoomCode = null; // party is over: don't rejoin on a later reconnect
+    disconnectFromParty();
+    showError(data && data.reason ? data.reason : 'Host ended the party');
   }
 });
 

@@ -29,6 +29,11 @@ public class SignalingClient : IDisposable
     public event Action<JsonElement>? SongUpdated;   // song object detected by the host
     public event Action? HostReconnecting;
     public event Action<string>? HostResumed;        // new host socket id
+    public event Action<string>? OfferRequested;     // listenerId whose stream needs a fresh offer
+
+    public bool IsConnected => _socket.Connected;
+
+    private static readonly TimeSpan AckTimeout = TimeSpan.FromSeconds(8);
 
     public SignalingClient(string serverUrl)
     {
@@ -112,6 +117,13 @@ public class SignalingClient : IDisposable
             return Task.CompletedTask;
         });
 
+        _socket.On("offer-requested", response =>
+        {
+            var data = Payload<OfferRequestedPayload>(response);
+            if (!string.IsNullOrEmpty(data.listenerId)) OfferRequested?.Invoke(data.listenerId);
+            return Task.CompletedTask;
+        });
+
         _socket.On("host-disconnected", response =>
         {
             string? reason = null;
@@ -134,39 +146,73 @@ public class SignalingClient : IDisposable
 
     public Task ConnectAsync() => _socket.ConnectAsync();
 
-    /// <summary>
-    /// Disconnects from the server, which causes it to see this client's socket
-    /// close and immediately clean up the room (mirrors what a full page reload
-    /// does in the web client, and what the socket 'disconnect' handler in
-    /// server/index.js relies on for host-initiated room teardown).
-    /// </summary>
     public Task DisconnectAsync()
     {
         CurrentRoomCode = null;
         return _socket.DisconnectAsync();
     }
 
-    public async Task<string> CreateRoomAsync()
+    /// <summary>Waits for an ack, giving up after <see cref="AckTimeout"/>.</summary>
+    private static async Task<T> WithTimeout<T>(TaskCompletionSource<T> tcs, T onTimeout)
     {
-        var tcs = new TaskCompletionSource<string>();
+        var finished = await Task.WhenAny(tcs.Task, Task.Delay(AckTimeout));
+        return finished == tcs.Task ? await tcs.Task : onTimeout;
+    }
+
+    /// <summary>Creates a room. The host token lets this client reclaim the room after a socket drop.</summary>
+    public async Task<CreateRoomResult> CreateRoomAsync()
+    {
+        var tcs = new TaskCompletionSource<CreateRoomResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await _socket.EmitAsync("create-room", response =>
         {
             var data = Payload<CreateRoomResponse>(response);
-            if (data.success)
-            {
-                CurrentRoomCode = data.roomId;
-                tcs.SetResult(data.roomId);
-            }
-            else
-            {
-                tcs.SetException(new InvalidOperationException("Failed to create room"));
-            }
+            tcs.TrySetResult(data.success ? new CreateRoomResult(data.roomId, data.hostToken) : null);
             return Task.CompletedTask;
         });
 
-        return await tcs.Task;
+        var result = await WithTimeout(tcs, null) ?? throw new InvalidOperationException("Failed to create room");
+        CurrentRoomCode = result.RoomId;
+        return result;
     }
+
+    /// <summary>Reclaims a room after this client's socket reconnected (new socket id).</summary>
+    public async Task<ResumeHostResult> ResumeHostAsync(string roomId, string hostToken)
+    {
+        var tcs = new TaskCompletionSource<ResumeHostResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await _socket.EmitAsync("resume-host", new object[] { new { roomId, hostToken } }, response =>
+        {
+            var data = Payload<ResumeHostResponse>(response);
+            tcs.TrySetResult(new ResumeHostResult(data.success, data.error, data.listeners ?? Array.Empty<string>(), data.participantCount));
+            return Task.CompletedTask;
+        });
+
+        return await WithTimeout(tcs, new ResumeHostResult(false, "The server did not respond", Array.Empty<string>(), 0));
+    }
+
+    /// <summary>Ends the party right away (the server otherwise holds a dropped host's room open).</summary>
+    public async Task EndRoomAsync()
+    {
+        CurrentRoomCode = null;
+        if (!_socket.Connected) return;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _socket.EmitAsync("end-room", _ => { tcs.TrySetResult(true); return Task.CompletedTask; });
+        await WithTimeout(tcs, false);
+    }
+
+    /// <summary>Leaves the party as a listener without dropping the socket.</summary>
+    public async Task LeaveRoomAsync()
+    {
+        CurrentRoomCode = null;
+        if (!_socket.Connected) return;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _socket.EmitAsync("leave-room", _ => { tcs.TrySetResult(true); return Task.CompletedTask; });
+        await WithTimeout(tcs, false);
+    }
+
+    /// <summary>Listener: asks the host for a fresh offer because the stream died or never arrived.</summary>
+    public Task RequestOfferAsync() => _socket.Connected ? _socket.EmitAsync("request-offer") : Task.CompletedTask;
 
     /// <summary>Joins an existing room as a listener. Resolves with the server's join-room-response.</summary>
     public async Task<JoinRoomResult> JoinRoomAsync(string roomCode)
@@ -227,6 +273,20 @@ public class SignalingClient : IDisposable
     {
         public bool success { get; set; }
         public string roomId { get; set; } = string.Empty;
+        public string hostToken { get; set; } = string.Empty;
+    }
+
+    private class ResumeHostResponse
+    {
+        public bool success { get; set; }
+        public string? error { get; set; }
+        public string[]? listeners { get; set; }
+        public int participantCount { get; set; }
+    }
+
+    private class OfferRequestedPayload
+    {
+        public string listenerId { get; set; } = string.Empty;
     }
 
     private class ListenerJoinedPayload
@@ -270,5 +330,9 @@ public class SignalingClient : IDisposable
     }
 }
 
+
+public sealed record CreateRoomResult(string RoomId, string HostToken);
+
+public sealed record ResumeHostResult(bool Success, string? Error, string[] Listeners, int ParticipantCount);
 
 public sealed record JoinRoomResult(bool Success, string? Error, string? RoomId, string? HostId, int ParticipantCount);

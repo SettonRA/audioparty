@@ -9,7 +9,7 @@
     <AssemblyName>AudioParty</AssemblyName>
     <RootNamespace>AudioPartyDesktop</RootNamespace>
     <Product>AudioParty</Product>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationIcon>Assets/audioparty.ico</ApplicationIcon>
   </PropertyGroup>

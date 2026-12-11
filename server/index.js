@@ -4,6 +4,8 @@ const http = require('http');
 const socketIO = require('socket.io');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const dgram = require('dgram');
 const RoomManager = require('./rooms');
 const ACRCloudService = require('./acrcloud-service');
 const discordService = require('./discord-service');
@@ -53,7 +55,7 @@ setInterval(() => {
   const now = Date.now();
   for (const room of roomManager.getAllRooms()) {
     if (now - room.createdAt >= MAX_SESSION_DURATION_MS) {
-      terminateRoom(room.id, 'Session reached the 6-hour time limit and was automatically ended');
+      terminateRoom(room.id, `Session reached the ${SESSION_MAX_HOURS}-hour time limit and was automatically ended`);
     }
   }
 }, SESSION_EXPIRY_CHECK_INTERVAL_MS);
@@ -199,95 +201,92 @@ app.get('/download/desktop', (req, res) => {
   res.download(DESKTOP_DOWNLOAD_FILE, info.filename);
 });
 
+// ---- TURN / ICE configuration ----------------------------------------------------------
+// TURN_SECRET (coturn "use-auth-secret") makes the server hand out short-lived credentials
+// (TURN REST API scheme: username "<expiry>:audioparty", password HMAC-SHA1(secret, username)).
+// TURN_USERNAME/TURN_CREDENTIAL static credentials remain as a fallback for older setups.
+const TURN_CREDENTIAL_TTL_SECONDS = (parseInt(process.env.TURN_CREDENTIAL_TTL_HOURS, 10) || 24) * 3600;
+
+function getTurnCredentials() {
+  if (process.env.TURN_SECRET) {
+    const username = `${Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECONDS}:audioparty`;
+    const credential = crypto.createHmac('sha1', process.env.TURN_SECRET).update(username).digest('base64');
+    return { username, credential };
+  }
+  if (process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+    return { username: process.env.TURN_USERNAME, credential: process.env.TURN_CREDENTIAL };
+  }
+  return null;
+}
+
 // API endpoint to get ICE server configuration
 app.get('/api/ice-servers', (req, res) => {
-  const iceServers = {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' }
-    ]
-  };
-  
-  // Add TURN server if configured
-  if (process.env.TURN_SERVER_URL && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
-    iceServers.iceServers.push({
-      urls: process.env.TURN_SERVER_URL,
-      username: process.env.TURN_USERNAME,
-      credential: process.env.TURN_CREDENTIAL
-    });
-    
-    // Add public TURN fallback
-    iceServers.iceServers.push({
-      urls: 'turn:openrelay.metered.ca:443',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    });
-    iceServers.iceServers.push({
-      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    });
+  const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+  const creds = process.env.TURN_SERVER_URL && getTurnCredentials();
+
+  if (creds) {
+    const turnUrl = process.env.TURN_SERVER_URL.split('?')[0];
+    // UDP first (best for audio), then TCP for networks that block UDP
+    iceServers.push({ urls: turnUrl, ...creds });
+    iceServers.push({ urls: `${turnUrl}?transport=tcp`, ...creds });
+    // Optional TLS relay (e.g. turns:turn.example.com:443) for locked-down networks
+    if (process.env.TURNS_SERVER_URL) {
+      iceServers.push({ urls: process.env.TURNS_SERVER_URL, ...creds });
+    }
   }
-  
-  res.json(iceServers);
+
+  res.set('Cache-Control', 'no-store');
+  res.json({ iceServers });
 });
+
+// Sends a STUN Binding Request over UDP: a real answer proves the TURN service itself is up,
+// not just that something is listening on the port.
+function stunBindingCheck(host, port, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4');
+    const transactionId = crypto.randomBytes(12);
+    const request = Buffer.alloc(20);
+    request.writeUInt16BE(0x0001, 0);      // Binding Request
+    request.writeUInt16BE(0, 2);           // no attributes
+    request.writeUInt32BE(0x2112A442, 4);  // magic cookie
+    transactionId.copy(request, 8);
+
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.close();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'timeout' }), timeoutMs);
+
+    sock.on('message', (msg) => {
+      if (msg.length >= 20 && msg.readUInt16BE(0) === 0x0101 && msg.subarray(8, 20).equals(transactionId)) {
+        finish({ ok: true });
+      }
+    });
+    sock.on('error', (err) => finish({ ok: false, error: err.message }));
+    sock.send(request, port, host, (err) => { if (err) finish({ ok: false, error: err.message }); });
+  });
+}
 
 // API endpoint to check TURN server status
 app.get('/api/turn-status', async (req, res) => {
   if (!process.env.TURN_SERVER_URL) {
     return res.json({ available: false, message: 'TURN server not configured' });
   }
-  
-  // Extract host and port from TURN URL
-  const turnUrl = process.env.TURN_SERVER_URL;
-  const match = turnUrl.match(/turn:([^:]+):(\d+)/);
-  
+
+  const match = process.env.TURN_SERVER_URL.match(/^turns?:([^:?]+):(\d+)/);
   if (!match) {
     return res.json({ available: false, message: 'Invalid TURN URL format' });
   }
-  
+
   const [, host, port] = match;
-  
-  // Simple TCP connection test to check if TURN server is reachable
-  const net = require('net');
-  const socket = new net.Socket();
-  const timeout = 3000; // 3 second timeout
-  
-  let isConnected = false;
-  
-  socket.setTimeout(timeout);
-  
-  socket.on('connect', () => {
-    isConnected = true;
-    socket.destroy();
-    res.json({ 
-      available: true, 
-      message: 'TURN server is reachable',
-      server: `${host}:${port}`
-    });
-  });
-  
-  socket.on('timeout', () => {
-    socket.destroy();
-    if (!isConnected) {
-      res.json({ 
-        available: false, 
-        message: 'TURN server connection timeout',
-        server: `${host}:${port}`
-      });
-    }
-  });
-  
-  socket.on('error', (err) => {
-    if (!isConnected) {
-      res.json({ 
-        available: false, 
-        message: `TURN server unreachable: ${err.message}`,
-        server: `${host}:${port}`
-      });
-    }
-  });
-  
-  socket.connect(parseInt(port), host);
+  const result = await stunBindingCheck(host, parseInt(port, 10));
+  res.json(result.ok
+    ? { available: true, message: 'TURN server is responding', server: `${host}:${port}` }
+    : { available: false, message: `TURN server not responding (${result.error})`, server: `${host}:${port}` });
 });
 
 // Catch-all route to serve index.html for room codes (enables URL-based room joining)
@@ -346,16 +345,84 @@ app.post('/api/identify-song', async (req, res) => {
   }
 });
 
+// Removes a listener from its room and tells the host and the rest of the room
+function removeListener(socket, room) {
+  roomManager.removeParticipant(room.id, socket.id);
+  socket.leave(room.id);
+  io.to(room.hostId).emit('listener-left', {
+    listenerId: socket.id,
+    participantCount: room.participants.length
+  });
+  io.to(room.id).emit('participant-count-updated', {
+    participantCount: room.participants.length
+  });
+  console.log(`User ${socket.id} left room ${room.id}`);
+}
+
+// Minimum gap between a listener's stream re-offer requests
+const OFFER_REQUEST_MIN_INTERVAL_MS = 3000;
+
 // Socket.io connection handling
 io.on('connection', (socket) => {
   console.log(`User connected: ${socket.id}`);
 
   // Create a new room
   socket.on('create-room', (callback) => {
+    const respond = typeof callback === 'function' ? callback : () => {};
+
+    // A socket hosts one party at a time: end any party it was still hosting
+    const previous = roomManager.getRoomByParticipant(socket.id);
+    if (previous && previous.hostId === socket.id) {
+      socket.leave(previous.id);
+      terminateRoom(previous.id, 'The host started a new party');
+    } else if (previous) {
+      removeListener(socket, previous);
+    }
+
     const room = roomManager.createRoom(socket.id);
     socket.join(room.id);
     console.log(`Room created: ${room.id} by ${socket.id}`);
-    callback({ success: true, roomId: room.id, hostToken: room.hostToken });
+    respond({ success: true, roomId: room.id, hostToken: room.hostToken });
+  });
+
+  // Host ended the party on purpose: tear it down now instead of waiting out the reconnect grace period
+  socket.on('end-room', (callback) => {
+    const respond = typeof callback === 'function' ? callback : () => {};
+    const room = roomManager.getRoomByParticipant(socket.id);
+
+    if (!room || room.hostId !== socket.id) {
+      respond({ success: false, error: 'Not hosting a party' });
+      return;
+    }
+
+    // Leave first so the host doesn't get its own "party ended" notice
+    socket.leave(room.id);
+    terminateRoom(room.id, 'The host ended the party');
+    respond({ success: true });
+  });
+
+  // Listener left on purpose (lets a client leave without dropping its socket)
+  socket.on('leave-room', (callback) => {
+    const respond = typeof callback === 'function' ? callback : () => {};
+    const room = roomManager.getRoomByParticipant(socket.id);
+    if (room && room.hostId !== socket.id) {
+      removeListener(socket, room);
+    }
+    respond({ success: true });
+  });
+
+  // Listener's stream died or never arrived: ask the host to send a fresh offer
+  socket.on('request-offer', () => {
+    const room = roomManager.getRoomByParticipant(socket.id);
+    if (!room || room.hostId === socket.id) return;
+    if (room.hostGraceTimer) return; // host is offline; it rebuilds every stream when it resumes
+
+    const now = Date.now();
+    if (socket.data.lastOfferRequest && now - socket.data.lastOfferRequest < OFFER_REQUEST_MIN_INTERVAL_MS) return;
+    socket.data.lastOfferRequest = now;
+
+    console.log(`Listener ${socket.id} requested a new offer in room ${room.id}`);
+    io.to(room.hostId).emit('offer-requested', { listenerId: socket.id });
   });
 
   // Host reconnected after a socket drop: reclaim the room under the new socket id
@@ -515,19 +582,7 @@ io.on('connection', (socket) => {
           terminateRoom(roomId, 'Host disconnected');
         }, HOST_GRACE_MS);
       } else {
-        // Listener left - notify host
-        roomManager.removeParticipant(room.id, socket.id);
-        io.to(room.hostId).emit('listener-left', {
-          listenerId: socket.id,
-          participantCount: room.participants.length
-        });
-        
-        // Notify all remaining listeners in the room about the updated count
-        io.to(room.id).emit('participant-count-updated', {
-          participantCount: room.participants.length
-        });
-        
-        console.log(`User ${socket.id} left room ${room.id}`);
+        removeListener(socket, room);
       }
     }
   });
