@@ -233,7 +233,7 @@ socket.on('offer', async (data) => {
         console.error('Error adding queued ICE candidate:', err));
     }
 
-    const answer = await pc.createAnswer();
+    const answer = tuneDescription(await pc.createAnswer()); // ask the host for stereo, high bitrate
     await pc.setLocalDescription(answer);
     if (generation !== offerGeneration) return;
 

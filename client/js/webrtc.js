@@ -28,6 +28,58 @@ async function getIceConfig() {
 // Warm the cache so the first connection doesn't wait on the fetch
 getIceConfig();
 
+// Opus settings for music. Chrome encodes mono at ~32 kbps unless the RECEIVER's SDP asks for
+// stereo and a higher bitrate, so these go into the host's offer, the listener's answer, and the
+// answer the host receives (which covers desktop listeners and older cached pages too).
+const OPUS_MUSIC_PARAMS = {
+  stereo: '1',
+  'sprop-stereo': '1',
+  maxaveragebitrate: '192000',
+  maxplaybackrate: '48000',
+  useinbandfec: '1'
+};
+
+function tuneOpusSdp(sdp) {
+  if (!sdp) return sdp;
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(eol);
+  const opusPts = new Set();
+  lines.forEach(line => {
+    const m = line.match(/^a=rtpmap:(\d+) opus\/48000/i);
+    if (m) opusPts.add(m[1]);
+  });
+  if (opusPts.size === 0) return sdp;
+
+  const seenFmtp = new Set();
+  const out = lines.map(line => {
+    const m = line.match(/^a=fmtp:(\d+) (.*)$/);
+    if (!m || !opusPts.has(m[1])) return line;
+    seenFmtp.add(m[1]);
+    const params = new Map();
+    m[2].split(';').map(p => p.trim()).filter(Boolean).forEach(p => {
+      const [k, ...v] = p.split('=');
+      params.set(k.trim(), v.join('=').trim());
+    });
+    Object.entries(OPUS_MUSIC_PARAMS).forEach(([k, v]) => params.set(k, v));
+    return `a=fmtp:${m[1]} ` + [...params].map(([k, v]) => (v === '' ? k : `${k}=${v}`)).join(';');
+  });
+
+  // Opus payload with no fmtp line at all: add one right after its rtpmap
+  const result = [];
+  out.forEach(line => {
+    result.push(line);
+    const m = line.match(/^a=rtpmap:(\d+) opus\/48000/i);
+    if (m && !seenFmtp.has(m[1])) {
+      result.push(`a=fmtp:${m[1]} ` + Object.entries(OPUS_MUSIC_PARAMS).map(([k, v]) => `${k}=${v}`).join(';'));
+    }
+  });
+  return result.join(eol);
+}
+
+function tuneDescription(desc) {
+  return { type: desc.type, sdp: tuneOpusSdp(desc.sdp) };
+}
+
 // Check browser compatibility
 function checkWebRTCSupport() {
   const hasWebRTC = !!(navigator.mediaDevices &&

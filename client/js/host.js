@@ -282,7 +282,8 @@ function stopStreaming() {
 }
 
 function applyGainControl(stream) {
-  hostAudioContext = new AudioContext();
+  // 48 kHz matches Opus, avoiding an extra resample when the device runs at 44.1 kHz
+  hostAudioContext = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
   const source = hostAudioContext.createMediaStreamSource(stream);
   
   hostGainNode = hostAudioContext.createGain();
@@ -420,7 +421,7 @@ async function createPeerConnection(listenerId) {
     if (!params.encodings) {
       params.encodings = [{}];
     }
-    params.encodings[0].maxBitrate = 510000; // 510 kbps for high quality audio
+    params.encodings[0].maxBitrate = 192000; // matches maxaveragebitrate in tuneOpusSdp (transparent stereo Opus)
     params.encodings[0].priority = 'high';
     params.encodings[0].networkPriority = 'high';
     sender.setParameters(params).catch(err => console.log('Failed to set encoding params:', err));
@@ -470,12 +471,13 @@ async function createPeerConnection(listenerId) {
       offerToReceiveAudio: false,
       offerToReceiveVideo: false
     });
-    await pc.setLocalDescription(offer);
+    const tunedOffer = tuneDescription(offer);
+    await pc.setLocalDescription(tunedOffer);
     console.log('Local description set for:', listenerId);
     
     socket.emit('offer', {
       target: listenerId,
-      offer: offer
+      offer: tunedOffer
     });
     
     console.log('Offer sent to:', listenerId);
@@ -491,7 +493,7 @@ socket.on('answer', async (data) => {
   if (pc) {
     try {
       console.log('Setting remote description for:', data.sender);
-      await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+      await pc.setRemoteDescription(new RTCSessionDescription(tuneDescription(data.answer)));
       console.log('Answer accepted from:', data.sender);
 
       const queued = pc.pendingCandidates || [];
